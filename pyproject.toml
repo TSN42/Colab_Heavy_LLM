@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colab-heavy-llm"
+version = "0.1.0"
+description = "Run frontier-class GGUF LLMs (including VRAM-exceeding MoE models) on Google Colab A100/High-RAM with HF search, web search, auto-save, and a ToS-safe ipywidgets UI."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+  {name = "colab-heavy-llm contributors"}
+]
+keywords = ["colab", "llm", "llama.cpp", "gguf", "huggingface", "moe", "a100", "ipywidgets"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "huggingface_hub[hf_xet]>=0.32.0",
+  "hf_transfer>=0.1.8",
+  "ipywidgets>=8.1.0",
+  "requests>=2.31.0",
+  "httpx>=0.27.0",
+  "beautifulsoup4>=4.12.0",
+  "ddgs>=9.0.0",
+  "psutil>=5.9.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/TSN42/Colab_Heavy_LLM"
+Repository = "https://github.com/TSN42/Colab_Heavy_LLM"
+Issues = "https://github.com/TSN42/Colab_Heavy_LLM/issues"
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "nbformat>=5.10.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

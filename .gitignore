@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.venv/
+venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Local model caches & outputs
+models/
+outputs/
+llama_bin/
+*.gguf
+*.log
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Local workspace agent instructions (do not publish to OSS repo)
+GEMINI.md

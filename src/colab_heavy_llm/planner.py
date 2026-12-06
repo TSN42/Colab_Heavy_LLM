@@ -296,6 +296,17 @@ def recommend_variants(
     if not evaluated:
         evaluated = [(v, build_launch_plan(hw, v, config=config)) for v in variants]
 
+    # Guard against unknown tiny auxiliary GGUFs (e.g. standalone BF16 helper heads in a 100GB+ repo).
+    max_total_gb = max((v.total_gb for v, _ in evaluated), default=0.0)
+    if max_total_gb >= 40.0:
+        non_outlier = [
+            item
+            for item in evaluated
+            if not (item[0].quality_score >= 95 and item[0].total_gb < max_total_gb * 0.15)
+        ]
+        if non_outlier:
+            evaluated = non_outlier
+
     fit_ram_or_vram = [
         (v, p) for v, p in evaluated if p.tier in {FitTier.VRAM_FULL, FitTier.HYBRID_RAM}
     ]

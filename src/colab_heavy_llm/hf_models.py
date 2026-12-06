@@ -66,6 +66,11 @@ _MOE_HINT_RE = re.compile(
     r"|glm[-_ ]?(?:4\.5|4\.6|5)|minimax[-_ ]?m|kimi[-_ ]?k|gpt[-_ ]?oss|a\d+b\b|flash)",
     re.IGNORECASE,
 )
+_AUX_DIR_NAMES = frozenset({"mtp", "mmproj", "draft", "lora", "adapter", "adapters", "imatrix", "projector", "vocab"})
+_AUX_FILE_RE = re.compile(
+    r"(?:^|[-_.])(?:mmproj|imatrix|mtp|draft|lora|adapter|projector|vocab|tokenizer)(?:[-_.]|$)",
+    re.IGNORECASE,
+)
 
 # Higher score = higher fidelity quantization (used for sorting / recommendations).
 _QUANT_QUALITY_ORDER: list[tuple[str, int]] = [
@@ -164,6 +169,7 @@ class RepoInspection:
     repo_id: str
     variants: tuple[GGUFVariant, ...]
     mmproj_files: tuple[str, ...] = ()
+    auxiliary_files: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     is_moe_hint: bool = False
     gated: bool = False
@@ -207,12 +213,32 @@ def extract_quant_name(path: str) -> str:
     return clean_name
 
 
+def classify_auxiliary_gguf(rfilename: str) -> Optional[str]:
+    """Return auxiliary category ('mmproj', 'mtp', 'aux') if file is not a standalone base LLM, else None."""
+    p = Path(rfilename)
+    lower_name = p.name.lower()
+    parent_parts = [part.lower() for part in p.parts[:-1]]
+
+    if "mmproj" in lower_name or "mmproj" in parent_parts:
+        return "mmproj"
+    if "mtp" in parent_parts or re.search(r"(?:^|[-_.])mtp(?:[-_.]|$)", lower_name):
+        return "mtp"
+    if any(part in _AUX_DIR_NAMES for part in parent_parts):
+        return "aux"
+    if _AUX_FILE_RE.search(p.stem.lower()):
+        return "aux"
+    return None
+
+
 def group_gguf_files(
     repo_id: str,
     file_entries: list[tuple[str, int]],
     tags: tuple[str, ...] = (),
 ) -> tuple[list[GGUFVariant], list[str]]:
     """Group GGUF files (including multi-part shards) into logical quantization variants.
+
+    Auxiliary GGUF files such as `mmproj-*`, `MTP/mtp-*`, `imatrix*`, `draft-*`, and `lora-*`
+    are excluded from standalone model variants so they are never selected as the base model.
 
     Parameters
     ----------
@@ -234,8 +260,9 @@ def group_gguf_files(
         lower_name = Path(rfilename).name.lower()
         if not lower_name.endswith(".gguf"):
             continue
-        if "mmproj" in lower_name or "imatrix" in lower_name:
-            if "mmproj" in lower_name:
+        aux_kind = classify_auxiliary_gguf(rfilename)
+        if aux_kind is not None:
+            if aux_kind == "mmproj":
                 mmproj_files.append(rfilename)
             continue
 
@@ -372,6 +399,9 @@ def inspect_gguf_repo(repo_id: str, token: Optional[str] = None) -> RepoInspecti
 
     tags = tuple(getattr(info, "tags", None) or ())
     variants, mmproj_files = group_gguf_files(repo_id.strip(), entries, tags=tags)
+    aux_files = sorted(
+        f for f, _ in entries if f.lower().endswith(".gguf") and classify_auxiliary_gguf(f) not in {None, "mmproj"}
+    )
     gguf_meta = dict(getattr(info, "gguf", None) or {})
     is_moe = detect_moe_hint(repo_id.strip(), tags=tags, filenames=tuple(f for f, _ in entries))
     if "architecture" in gguf_meta and "moe" in str(gguf_meta["architecture"]).lower():
@@ -381,6 +411,7 @@ def inspect_gguf_repo(repo_id: str, token: Optional[str] = None) -> RepoInspecti
         repo_id=repo_id.strip(),
         variants=tuple(variants),
         mmproj_files=tuple(mmproj_files),
+        auxiliary_files=tuple(aux_files),
         tags=tags,
         is_moe_hint=is_moe,
         gated=bool(getattr(info, "gated", False)),

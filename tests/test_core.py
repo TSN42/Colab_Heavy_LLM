@@ -201,6 +201,10 @@ class TestLaunchPlanner(unittest.TestCase):
 
         gb = 1024**3
         entries = [
+            # Auxiliary MTP / mmproj files must be excluded and never selected as the base model!
+            ("MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf", 5 * gb),
+            ("mtp-Qwen3.8-Flash-Next-BF16.gguf", 8 * gb),
+            ("mmproj-BF16.gguf", 1 * gb),
             ("Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00004.gguf", 47 * gb),
             ("Q8_0/Qwen3.8-Flash-Next-Q8_0-00002-of-00004.gguf", 47 * gb),
             ("Q8_0/Qwen3.8-Flash-Next-Q8_0-00003-of-00004.gguf", 47 * gb),
@@ -210,7 +214,9 @@ class TestLaunchPlanner(unittest.TestCase):
             ("UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00002.gguf", 36 * gb),
             ("UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00002.gguf", 36 * gb),
         ]
-        variants, _ = group_gguf_files(DEFAULT_REPO_ID, entries)
+        variants, mmproj = group_gguf_files(DEFAULT_REPO_ID, entries)
+        self.assertEqual(mmproj, ["mmproj-BF16.gguf"])
+        self.assertEqual({v.quant_name for v in variants}, {"Q8_0", "UD-Q4_K_XL", "UD-Q2_K_XL"})
         recs = recommend_variants(hw_measured, variants)
         self.assertIsNotNone(recs["balanced"])
         self.assertIsNotNone(recs["max_quality"])

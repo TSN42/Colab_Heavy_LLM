@@ -18,6 +18,8 @@ from colab_heavy_llm.hf_models import (
     download_variant,
     group_gguf_files,
     is_variant_cached,
+    parse_model_target,
+    resolve_target_from_entries,
 )
 from colab_heavy_llm.installer import build_cache_key
 from colab_heavy_llm.runtime_guard import IdleAutoStopper, SessionCostTracker, estimate_cu_per_hour
@@ -126,6 +128,45 @@ class TestRuntimeGuardAndCU(unittest.TestCase):
         stopper.stop()
 
 
+class TestDirectModelTargetParsing(unittest.TestCase):
+    def test_parse_and_resolve_urls_and_repo_quant(self) -> None:
+        gb = 1024**3
+        entries = [
+            ("MTP/mtp-Qwen3.8-Flash-Next-shared-BF16.gguf", 5 * gb),
+            ("UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf", 24 * gb),
+            ("UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf", 24 * gb),
+            ("UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf", 24 * gb),
+            ("UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf", 23 * gb),
+        ]
+
+        # 1. File URL (pointing at shard 1 -> auto-collects all 4 shards, never MTP)
+        t_file = parse_model_target(
+            "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/"
+            "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf?download=true"
+        )
+        self.assertEqual(t_file.kind, "file")
+        v_file = resolve_target_from_entries(t_file, entries)
+        self.assertEqual(v_file.shard_count, 4)
+        self.assertEqual(v_file.total_gb, 95.0)
+        self.assertEqual(v_file.quant_name, "UD-Q4_K_XL")
+
+        # 2. Folder URL
+        t_dir = parse_model_target(
+            "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL"
+        )
+        self.assertEqual(t_dir.kind, "folder")
+        v_dir = resolve_target_from_entries(t_dir, entries)
+        self.assertEqual(v_dir.shard_count, 4)
+        self.assertEqual(v_dir.total_gb, 95.0)
+
+        # 3. repo:quant syntax
+        t_quant = parse_model_target("unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL")
+        self.assertEqual(t_quant.kind, "quant")
+        v_quant = resolve_target_from_entries(t_quant, entries)
+        self.assertEqual(v_quant.shard_count, 4)
+        self.assertEqual(v_quant.total_gb, 95.0)
+
+
 class TestPrepareCpuNotebook(unittest.TestCase):
     def test_prepare_cpu_notebook_integrity(self) -> None:
         nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "Prepare_CPU.ipynb"
@@ -134,7 +175,7 @@ class TestPrepareCpuNotebook(unittest.TestCase):
         self.assertEqual(nb.get("nbformat"), 4)
 
         code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
-        self.assertEqual(len(code_cells), 3)
+        self.assertEqual(len(code_cells), 4)
         full_code = ""
         for idx, cell in enumerate(code_cells):
             src = "".join(cell.get("source", []))
@@ -142,7 +183,8 @@ class TestPrepareCpuNotebook(unittest.TestCase):
             full_code += "\n" + src
 
         self.assertIn("https://github.com/TSN42/Colab_Heavy_LLM.git", full_code)
-        self.assertIn("render_cpu_preparer", full_code)
+        self.assertIn("prepare_to_drive", full_code)
+        self.assertIn("unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL", full_code)
 
 
 if __name__ == "__main__":

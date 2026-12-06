@@ -12,6 +12,7 @@ from .chat_engine import ChatEngine, ChatTurnResult, split_reasoning_and_content
 from .hardware import HardwareSpec, detect_hardware, format_hardware_markdown, read_live_memory_usage
 from .hf_models import (
     CURATED_PRESETS,
+    DEFAULT_MODEL_TARGET,
     DEFAULT_REPO_ID,
     GGUFVariant,
     HFModelSummary,
@@ -21,6 +22,8 @@ from .hf_models import (
     inspect_gguf_repo,
     is_drive_cache_available,
     is_variant_cached,
+    parse_model_target,
+    resolve_model_target,
     search_gguf_models,
 )
 from .installer import LlamaCppInstallation, ensure_llama_cpp
@@ -107,6 +110,259 @@ class ColabHeavyLLMApp:
             status_callback=print,
         )
         return self.installation
+
+    def _reference_a100_80_hw(self) -> HardwareSpec:
+        return HardwareSpec(
+            gpu_name="NVIDIA A100-SXM4-80GB (Target)",
+            gpu_vram_gb=79.25,
+            gpu_free_vram_gb=78.83,
+            gpu_count=1,
+            cuda_version="13.0",
+            compute_capability="8.0",
+            ram_total_gb=167.05,
+            ram_available_gb=163.98,
+            cpu_cores=12,
+            physical_cpu_cores=6,
+            has_avx512_vnni=True,
+            disk_path="/content",
+            disk_total_gb=235.68,
+            disk_free_gb=235.58,
+            is_colab=True,
+            drive_mounted=True,
+        )
+
+    def search_and_display(
+        self,
+        query: str = "",
+        author: str = "",
+        sort: str = "downloads",
+        limit: int = 15,
+        token: Optional[str] = None,
+    ) -> list[HFModelSummary]:
+        """Synchronously search Hugging Face GGUF models and render a clean clickable table."""
+        from IPython.display import HTML, display
+
+        results = search_gguf_models(query=query, author=author, sort=sort, limit=limit, token=token)
+        if not results:
+            print("No matching GGUF repositories found.")
+            return []
+
+        rows = []
+        for idx, m in enumerate(results, start=1):
+            hf_url = f"https://huggingface.co/{m.repo_id}/tree/main"
+            moe = "MoE" if m.is_moe_hint else "-"
+            rows.append(
+                f"<tr><td>{idx}</td>"
+                f"<td><code>{_esc(m.repo_id)}</code></td>"
+                f"<td><a href='{_esc(hf_url)}' target='_blank' rel='noopener'>Browse Files</a></td>"
+                f"<td style='text-align:right;'>{m.downloads:,}</td>"
+                f"<td style='text-align:right;'>{m.likes:,}</td>"
+                f"<td>{moe}</td>"
+                f"<td>{_esc(m.last_modified)}</td></tr>"
+            )
+        table_html = (
+            "<div style='overflow-x:auto;'>"
+            "<table style='border-collapse:collapse;width:100%;font-size:13px;'>"
+            "<thead><tr style='background:#f3f4f6;text-align:left;'>"
+            "<th>#</th><th>Repo ID</th><th>HF Files</th><th>Downloads</th><th>Likes</th><th>Arch</th><th>Updated</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table></div>"
+            "<p style='font-size:12px;color:#555;'>Tip: Click <b>Browse Files</b> to copy any GGUF file/folder URL directly, "
+            "or inspect a repo in the cell below.</p>"
+        )
+        display(HTML(table_html))
+        return results
+
+    def inspect_and_display(
+        self,
+        repo_or_url: str = DEFAULT_REPO_ID,
+        token: Optional[str] = None,
+        for_a100_80gb: bool = False,
+    ) -> RepoInspection:
+        """Synchronously list all standalone GGUF variants, exact filenames, and hardware fit."""
+        from IPython.display import HTML, display
+
+        parsed = parse_model_target(repo_or_url)
+        hw_ref = self._reference_a100_80_hw() if for_a100_80gb else detect_hardware()
+        inspection = inspect_gguf_repo(parsed.repo_id, token=token)
+
+        if not inspection.variants:
+            print(f"No standalone GGUF base models found in {parsed.repo_id}.")
+            return inspection
+
+        recs = recommend_variants(hw_ref, inspection.variants)
+        rec_k = recs["balanced"][0].quant_name if recs["balanced"] else ""
+        max_k = recs["max_quality"][0].quant_name if recs["max_quality"] else ""
+        drive_ok = is_drive_cache_available(self.drive_models_cache_dir)
+
+        rows = []
+        for v in inspection.variants:
+            p = build_launch_plan(hw_ref, v)
+            copy_spec = f"{v.repo_id}:{v.quant_name}"
+            flags = []
+            if is_variant_cached(v, self.models_dir):
+                flags.append("⚡Local")
+            elif drive_ok and is_variant_cached(v, self.drive_models_cache_dir):
+                flags.append("⚡Drive")
+            if v.quant_name == rec_k:
+                flags.append("★Recommended")
+            if v.quant_name == max_k and max_k != rec_k:
+                flags.append("★Max Quality")
+            rows.append(
+                f"<tr>"
+                f"<td><code>{_esc(copy_spec)}</code></td>"
+                f"<td style='text-align:right;'><b>{v.total_gb:.2f} GB</b></td>"
+                f"<td style='text-align:center;'>{v.shard_count}</td>"
+                f"<td>{p.badge} {_esc(p.label)}</td>"
+                f"<td>{' '.join(flags)}</td>"
+                f"<td style='font-size:11px;'><code>{_esc(v.primary_file)}</code></td>"
+                f"</tr>"
+            )
+
+        aux_note = ""
+        if inspection.auxiliary_files or inspection.mmproj_files:
+            aux_list = [*inspection.auxiliary_files, *inspection.mmproj_files]
+            aux_preview = ", ".join(f"<code>{_esc(f)}</code>" for f in aux_list[:8])
+            aux_note = (
+                f"<p style='font-size:12px;color:#6b7280;'>"
+                f"Excluded non-base auxiliary GGUF files ({len(aux_list)}): {aux_preview}</p>"
+            )
+
+        hf_url = f"https://huggingface.co/{inspection.repo_id}/tree/main"
+        html_out = (
+            f"<div><b>Repository:</b> <a href='{_esc(hf_url)}' target='_blank' rel='noopener'>"
+            f"<code>{_esc(inspection.repo_id)}</code></a> "
+            f"(Fit evaluated for: <code>{_esc(hw_ref.profile_label)}</code>)</div>"
+            "<div style='overflow-x:auto;margin-top:6px;'>"
+            "<table style='border-collapse:collapse;width:100%;font-size:13px;'>"
+            "<thead><tr style='background:#f3f4f6;text-align:left;'>"
+            "<th>Copy to MODEL_TARGET</th><th>Total Size</th><th>Shards</th><th>Fit Tier</th><th>Notes</th><th>Primary File</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table></div>"
+            + aux_note
+        )
+        display(HTML(html_out))
+        return inspection
+
+    def prepare_to_drive(
+        self,
+        model_target: str = DEFAULT_MODEL_TARGET,
+        token: Optional[str] = None,
+        max_workers: int = 8,
+    ) -> Path:
+        """Download a specific HF URL / `repo:quant` directly into Google Drive cache with full visibility."""
+        if not is_drive_cache_available(self.drive_models_cache_dir):
+            raise RuntimeError(
+                f"Google Drive is not mounted ({self.drive_models_cache_dir}). Run the Drive mount cell first."
+            )
+
+        hw_ref = self._reference_a100_80_hw()
+        variant, _ = resolve_model_target(model_target, hw=hw_ref, token=token)
+        plan = build_launch_plan(hw_ref, variant)
+
+        print(f"Target Repo : {variant.repo_id}")
+        print(f"Quantization: {variant.quant_name} ({variant.total_gb:.2f} GB, {variant.shard_count} file(s))")
+        print(f"A100 80G Fit: {plan.badge} {plan.label} — {plan.speed_hint}")
+        print("Files to download:")
+        for rel in variant.files:
+            print(f"  - {rel}")
+        print(f"Destination : {self.drive_models_cache_dir}\n")
+
+        primary = download_variant(
+            variant=variant,
+            local_dir=self.drive_models_cache_dir,
+            prefer_drive_cache=False,
+            save_to_drive_cache=False,
+            token=token,
+            max_workers=max_workers,
+            status_callback=print,
+        )
+        print(
+            f"\nDone! Cached in Google Drive: {primary}\n"
+            f"In Colab_Heavy_LLM.ipynb (A100), set MODEL_TARGET = \"{variant.repo_id}:{variant.quant_name}\" to restore & launch."
+        )
+        return primary
+
+    def launch_target(
+        self,
+        model_target: str = DEFAULT_MODEL_TARGET,
+        n_ctx: int = 16384,
+        kv_cache_quant: str = "q8_0",
+        offload_mode: str = "auto",
+        n_cpu_moe: Optional[int] = None,
+        allow_ssd_mmap: bool = False,
+        prefer_drive_cache: bool = True,
+        save_to_drive_cache: bool = False,
+        token: Optional[str] = None,
+        max_workers: int = 8,
+    ) -> str:
+        """Synchronously resolve, verify, download/restore, and start llama-server with clear stdout progress."""
+        self.hw = detect_hardware()
+        self.cost_tracker.hw = self.hw
+        if self.installation is None:
+            self.setup_runtime(allow_source_fallback=True)
+
+        variant, _ = resolve_model_target(model_target, hw=self.hw, token=token)
+        cfg = LaunchConfig(
+            n_ctx=int(n_ctx),
+            kv_cache_quant=kv_cache_quant,
+            offload_mode=offload_mode,
+            n_cpu_moe=n_cpu_moe,
+            allow_ssd_mmap=allow_ssd_mmap,
+            port=self.port,
+        )
+        plan = build_launch_plan(self.hw, variant, config=cfg)
+
+        print(f"=== Selected Model ===")
+        print(f"Repo / Quant : {variant.repo_id} [{variant.quant_name}]")
+        print(f"Total Size   : {variant.total_gb:.2f} GB ({variant.shard_count} file(s))")
+        for rel in variant.files:
+            print(f"  - {rel}")
+        print(f"Hardware Fit : {plan.badge} {plan.label}")
+        print(f"Summary      : {plan.summary}")
+        print(f"Speed Hint   : {plan.speed_hint}")
+        print(f"Est. Memory  : VRAM ~{plan.estimated_vram_gb:.1f} GB (KV ~{plan.kv_cache_gb:.1f} GB) | RAM ~{plan.estimated_ram_gb:.1f} GB")
+        for w in plan.warnings:
+            print(f"[Notice] {w}")
+
+        if not plan.can_launch:
+            raise RuntimeError(
+                f"Launch blocked ({plan.badge} {plan.label}): {plan.summary}\n"
+                "If this is an SSD mmap model, set ALLOW_SSD_MMAP = True to opt in."
+            )
+
+        self.auto_stopper.set_busy(True)
+        try:
+            primary_path = download_variant(
+                variant=variant,
+                local_dir=self.models_dir,
+                drive_cache_dir=self.drive_models_cache_dir,
+                prefer_drive_cache=prefer_drive_cache,
+                save_to_drive_cache=save_to_drive_cache,
+                token=token,
+                max_workers=max_workers,
+                status_callback=print,
+            )
+            self.hw = detect_hardware()
+            final_plan = build_launch_plan(self.hw, variant, config=cfg, model_path=primary_path)
+            assert self.installation is not None
+            url = self.server.start(
+                installation=self.installation,
+                plan=final_plan,
+                model_label=f"{variant.repo_id} [{variant.quant_name}]",
+                status_callback=print,
+            )
+            self._init_chat_session(variant, final_plan)
+            self.cost_tracker.record_checkpoint(
+                model_label=f"{variant.repo_id} [{variant.quant_name}]",
+                note="server_started",
+            )
+            print(f"\nREADY on {url}! Run the Chat UI cell below.")
+            return url
+        finally:
+            self.auto_stopper.set_busy(False)
 
     def _init_chat_session(self, variant: GGUFVariant, plan: LaunchPlan) -> None:
         label = f"{variant.repo_id} [{variant.quant_name}]"
@@ -570,9 +826,9 @@ class ColabHeavyLLMApp:
         display(container)
 
         if auto_inspect_default and default_repo_id:
-            threading.Thread(target=inspect_repo, args=(default_repo_id,), daemon=True).start()
+            inspect_repo(default_repo_id)
 
-        return container
+        return None
 
     def render_chat_ui(self) -> Any:
         """Render the ToS-safe in-notebook chat UI with streaming, web search, reasoning fold, and auto-save."""
@@ -806,7 +1062,7 @@ class ColabHeavyLLMApp:
             layout=widgets.Layout(width="100%"),
         )
         display(container)
-        return container
+        return None
 
     def render_cpu_preparer(
         self,
@@ -955,8 +1211,8 @@ class ColabHeavyLLMApp:
         )
         display(box)
         if auto_inspect_default and default_repo_id:
-            threading.Thread(target=do_inspect, args=(default_repo_id,), daemon=True).start()
-        return box
+            do_inspect(default_repo_id)
+        return None
 
     def run_batch_tasks(
         self,

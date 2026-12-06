@@ -10,8 +10,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import unquote, urlparse
 
 DEFAULT_REPO_ID = "unsloth/Qwen3.8-Flash-Next-GGUF"
+DEFAULT_MODEL_TARGET = "unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL"
 
 # Curated high-capability open-weight GGUF repositories suited for A100 80GB/40GB + High-RAM.
 # Users can search ANY GGUF repository on Hugging Face in addition to these presets.
@@ -377,6 +379,221 @@ def search_gguf_models(
             )
         )
     return results
+
+
+@dataclass(frozen=True)
+class ParsedModelTarget:
+    """Normalized specification parsed from a HF URL, `repo:quant`, or `org/repo`."""
+
+    raw: str
+    repo_id: str
+    kind: str  # "file" | "folder" | "quant" | "repo"
+    subpath: str = ""  # relative path inside repo (for file/folder)
+    quant_hint: str = ""  # quant label (for repo:quant)
+
+
+def parse_model_target(spec: str) -> ParsedModelTarget:
+    """Parse a Hugging Face file/folder/repo URL, `org/repo:QUANT`, or `org/repo`.
+
+    Supported examples:
+    - `https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/UD-Q4_K_XL/model-00001-of-00004.gguf`
+    - `https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q4_K_XL/model-00001-of-00004.gguf`
+    - `https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL`
+    - `https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF`
+    - `unsloth/Qwen3.8-Flash-Next-GGUF:UD-Q4_K_XL`
+    - `unsloth/Qwen3.8-Flash-Next-GGUF`
+    """
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("Model target cannot be empty.")
+
+    # Full Hugging Face URL
+    if raw.startswith("http://") or raw.startswith("https://") or raw.startswith("hf.co/") or raw.startswith("huggingface.co/"):
+        normalized_url = raw if "://" in raw else f"https://{raw}"
+        parsed = urlparse(normalized_url)
+        parts = [unquote(p) for p in parsed.path.strip("/").split("/") if p]
+        if len(parts) < 2:
+            raise ValueError(f"Invalid Hugging Face URL (expected org/repo): {raw}")
+        repo_id = f"{parts[0]}/{parts[1]}"
+        if len(parts) >= 5 and parts[2] in {"blob", "resolve", "raw"}:
+            subpath = "/".join(parts[4:])
+            return ParsedModelTarget(raw=raw, repo_id=repo_id, kind="file", subpath=subpath)
+        if len(parts) >= 5 and parts[2] == "tree":
+            subpath = "/".join(parts[4:]).strip("/")
+            return ParsedModelTarget(raw=raw, repo_id=repo_id, kind="folder", subpath=subpath)
+        return ParsedModelTarget(raw=raw, repo_id=repo_id, kind="repo")
+
+    # `org/repo:QUANT` or `org/repo/path/to/file.gguf`
+    if ":" in raw:
+        repo_part, quant_part = raw.split(":", 1)
+        repo_id = repo_part.strip().strip("/")
+        quant_hint = quant_part.strip()
+        if "/" not in repo_id:
+            raise ValueError(f"Invalid repo:quant specification: {raw}")
+        if quant_hint.lower().endswith(".gguf"):
+            return ParsedModelTarget(raw=raw, repo_id=repo_id, kind="file", subpath=quant_hint)
+        return ParsedModelTarget(raw=raw, repo_id=repo_id, kind="quant", quant_hint=quant_hint)
+
+    parts = [p for p in raw.strip("/").split("/") if p]
+    if len(parts) < 2:
+        raise ValueError(f"Expected 'org/repo', 'org/repo:QUANT', or a Hugging Face URL. Got: {raw}")
+    repo_id = f"{parts[0]}/{parts[1]}"
+    if len(parts) > 2:
+        subpath = "/".join(parts[2:])
+        kind = "file" if subpath.lower().endswith(".gguf") else "folder"
+        return ParsedModelTarget(raw=raw, repo_id=repo_id, kind=kind, subpath=subpath)
+
+    return ParsedModelTarget(raw=raw, repo_id=repo_id, kind="repo")
+
+
+def resolve_target_from_entries(
+    target: ParsedModelTarget,
+    file_entries: list[tuple[str, int]],
+    tags: tuple[str, ...] = (),
+) -> GGUFVariant:
+    """Resolve a parsed target against repository `(rfilename, size_bytes)` entries with zero guesswork."""
+    gguf_entries = [(f, int(s or 0)) for f, s in file_entries if f.lower().endswith(".gguf")]
+    if not gguf_entries:
+        raise ValueError(f"No .gguf files found in repository '{target.repo_id}'.")
+
+    all_names = tuple(f for f, _ in gguf_entries)
+    is_moe = detect_moe_hint(target.repo_id, tags=tags, filenames=all_names)
+
+    if target.kind == "file":
+        sub = target.subpath.strip("/")
+        matched = [item for item in gguf_entries if item[0] == sub]
+        if not matched:
+            # Also allow matching by basename if user pasted only filename
+            matched = [item for item in gguf_entries if Path(item[0]).name == Path(sub).name]
+        if not matched:
+            raise FileNotFoundError(f"File '{sub}' not found in '{target.repo_id}'.")
+
+        chosen_path = matched[0][0]
+        shard_m = _SHARD_RE.match(chosen_path)
+        if shard_m:
+            base = shard_m.group("base")
+            expected = int(shard_m.group("total"))
+            shard_files = sorted(
+                [item for item in gguf_entries if (m := _SHARD_RE.match(item[0])) and m.group("base") == base],
+                key=lambda x: x[0],
+            )
+        else:
+            expected = 1
+            shard_files = [matched[0]]
+
+        q_name = extract_quant_name(chosen_path)
+        return GGUFVariant(
+            repo_id=target.repo_id,
+            quant_name=q_name,
+            files=tuple(f for f, _ in shard_files),
+            total_bytes=sum(s for _, s in shard_files),
+            is_moe_hint=is_moe,
+            is_dynamic_quant=q_name.upper().startswith("UD-"),
+            quality_score=score_quant_name(q_name),
+            expected_shards=expected,
+            complete=len(shard_files) == expected,
+        )
+
+    if target.kind == "folder":
+        prefix = target.subpath.strip("/") + "/"
+        in_folder = sorted([item for item in gguf_entries if item[0].startswith(prefix)], key=lambda x: x[0])
+        if not in_folder:
+            raise FileNotFoundError(f"No .gguf files found under folder '{target.subpath}' in '{target.repo_id}'.")
+        # Prefer standalone model files inside the folder if aux files sit alongside them
+        non_aux = [item for item in in_folder if classify_auxiliary_gguf(item[0]) is None]
+        chosen = non_aux or in_folder
+        q_name = extract_quant_name(chosen[0][0])
+        return GGUFVariant(
+            repo_id=target.repo_id,
+            quant_name=q_name,
+            files=tuple(f for f, _ in chosen),
+            total_bytes=sum(s for _, s in chosen),
+            is_moe_hint=is_moe,
+            is_dynamic_quant=q_name.upper().startswith("UD-"),
+            quality_score=score_quant_name(q_name),
+            expected_shards=len(chosen),
+            complete=True,
+        )
+
+    variants, _ = group_gguf_files(target.repo_id, gguf_entries, tags=tags)
+    if not variants:
+        raise ValueError(
+            f"No standalone base GGUF model variants found in '{target.repo_id}' "
+            "(only auxiliary files such as MTP/mmproj were present)."
+        )
+
+    if target.kind == "quant":
+        hint_upper = target.quant_hint.upper()
+        # 1. Exact quant_name match
+        for v in variants:
+            if v.quant_name.upper() == hint_upper:
+                return v
+        # 2. Parent folder exact match (e.g. UD-Q4_K_XL/...)
+        for v in variants:
+            if any(Path(f).parent.name.upper() == hint_upper for f in v.files):
+                return v
+        # 3. Substring match on quant_name or filename
+        for v in variants:
+            if hint_upper in v.quant_name.upper() or any(hint_upper in f.upper() for f in v.files):
+                return v
+        available = ", ".join(f"{v.quant_name} ({v.total_gb:.1f}GB)" for v in variants[:12])
+        raise ValueError(
+            f"Quantization '{target.quant_hint}' not found in '{target.repo_id}'. "
+            f"Available variants: {available}"
+        )
+
+    # kind == "repo": return first (highest quality) — caller can also inspect all variants to pick best fit.
+    return variants[0]
+
+
+def resolve_model_target(
+    spec: str,
+    hw: Optional[Any] = None,
+    token: Optional[str] = None,
+) -> tuple[GGUFVariant, RepoInspection]:
+    """Resolve a HF URL / `repo:quant` / `org/repo` against live Hugging Face Hub metadata."""
+    target = parse_model_target(spec)
+    api = _get_hf_api(token=token)
+    info = api.model_info(repo_id=target.repo_id, files_metadata=True)
+
+    siblings = getattr(info, "siblings", None) or []
+    entries: list[tuple[str, int]] = []
+    for sib in siblings:
+        rfilename = getattr(sib, "rfilename", "")
+        size = getattr(sib, "size", None)
+        if size is None:
+            lfs = getattr(sib, "lfs", None)
+            if isinstance(lfs, dict):
+                size = lfs.get("size", 0)
+            elif lfs is not None:
+                size = getattr(lfs, "size", 0)
+        entries.append((rfilename, int(size or 0)))
+
+    tags = tuple(getattr(info, "tags", None) or ())
+    variants, mmproj_files = group_gguf_files(target.repo_id, entries, tags=tags)
+    aux_files = sorted(
+        f for f, _ in entries if f.lower().endswith(".gguf") and classify_auxiliary_gguf(f) not in {None, "mmproj"}
+    )
+    inspection = RepoInspection(
+        repo_id=target.repo_id,
+        variants=tuple(variants),
+        mmproj_files=tuple(mmproj_files),
+        auxiliary_files=tuple(aux_files),
+        tags=tags,
+        is_moe_hint=detect_moe_hint(target.repo_id, tags=tags, filenames=tuple(f for f, _ in entries)),
+        gated=bool(getattr(info, "gated", False)),
+        gguf_metadata=dict(getattr(info, "gguf", None) or {}),
+    )
+
+    if target.kind == "repo" and hw is not None and variants:
+        from .planner import recommend_variants
+
+        recs = recommend_variants(hw, variants)
+        if recs["balanced"] is not None:
+            return recs["balanced"][0], inspection
+
+    variant = resolve_target_from_entries(target, entries, tags=tags)
+    return variant, inspection
 
 
 def inspect_gguf_repo(repo_id: str, token: Optional[str] = None) -> RepoInspection:
